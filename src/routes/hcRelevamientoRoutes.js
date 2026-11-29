@@ -16,6 +16,8 @@ router.get('/casos', controller.listCasos);
 router.get('/casos/:id', controller.getCaso);
 router.put('/casos/:id/revision', controller.putRevision);
 router.get('/desvios', controller.getDesvios);
+// Beneficios en «insumo» (la lectura no alcanza): listado filtrable con los identificadores de la causa y de la constancia
+router.get('/revision/beneficios', controller.listBeneficiosRevision);
 
 // Evaluador BlueCorp (anexos del haber de caja de las liquidaciones de programa)
 router.get('/programa/resumen', controller.getProgramaResumen);

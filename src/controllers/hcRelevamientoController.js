@@ -11,6 +11,7 @@ const mongoose = require('mongoose');
 const AWS = require('aws-sdk');
 const { CausasSegSoc } = require('pjn-models');
 const { logger } = require('../config/pino');
+const { CLASES, ETIQUETAS, sinAcentos, diagnosticoLectura, itemBeneficio, filtrarBeneficios, facetasBeneficios } = require('../utils/hcLectura');
 
 const suelto = (nombre, coleccion) =>
   mongoose.models[nombre] || mongoose.model(nombre, new mongoose.Schema({}, { strict: false, collection: coleccion }));
@@ -20,6 +21,76 @@ const Prpa = suelto('PrevisionalPrpa', 'previsional-prpa');
 const Revision = mongoose.models.HcRevision || mongoose.model('HcRevision', new mongoose.Schema({ _id: mongoose.Schema.Types.ObjectId }, { strict: false, collection: 'previsional-hc-revisiones', _id: false }));
 
 const Carga = suelto('PrpaCarga', 'previsional-prpa-cargas');
+const RegistroCausa = suelto('HcRegistroCausa', 'previsional-hc-causas');
+
+// ── Beneficios en revisión (estado «insumo») ──────────────────────────────────────────────────────────────────────
+// El listado cruza la evaluación (motivos), la constancia (identificadores, lo leído) y la causa (carátula). Filtrar y
+// ordenar eso con consultas exigiría índices nuevos en colecciones que escriben los workers; son ~20.000 ítems livianos,
+// así que se arma un índice en memoria (unos segundos contra el secundario) y se renueva cada 5 minutos o cuando la
+// admin guarda una revisión o sube una constancia. Las carátulas (que no cambian) se completan aparte y quedan en memoria.
+const TTL_INDICE = 5 * 60 * 1000;
+const PROY_EVAL_INDICE = { fuente: 1, estado: 1, causaYear: 1, fadMes: 1, pension: 1, moratoria: 1, causas: 1, componentes: 1, correccionesFecha: 1, revision: 1, docKey: 1, hojaIdx: 1, evaluadoEn: 1 };
+const PROY_PRPA_INDICE = {
+  causaId: 1, causaNumber: 1, causaYear: 1, fuero: 1, juzgado: 1, secretaria: 1, tipoPrestacion: 1, moratoria: 1, movFecha: 1, movOrigen: 1,
+  url: 1, hojaIdx: 1, docKey: 1, extraidoEn: 1, fechas: 1, impresos: 1, tiempos: 1,
+  'calidad.ok': 1, 'calidad.filas': 1, 'calidad.controles': 1, 'calidad.advertencias': 1,
+  'hoja.paginas': 1, 'hoja.tipoPrestacion': 1, 'hoja.moratoria': 1
+};
+let indice = null;          // { items, creadoEn }
+let indicePromesa = null;
+const caratulas = new Map(); // causaId → carátula
+let caratulasPromesa = null;
+
+async function cargarIndice() {
+  const evs = await Evaluacion.find({ fuente: 'detalleBeneficio', estado: 'insumo' }, PROY_EVAL_INDICE).lean();
+  const ids = evs.map((e) => e._id);
+  const [prpas, revisiones, registro, cargas] = await Promise.all([
+    Prpa.find({ _id: { $in: ids } }, PROY_PRPA_INDICE).lean(),
+    Revision.find({}, { estado: 1, correcciones: 1 }).lean(),
+    RegistroCausa.find({}, { beneficios: 1 }).lean(),
+    Carga.find({ prpaId: { $ne: null } }, { prpaId: 1, estado: 1, subidoEn: 1 }).sort({ subidoEn: 1 }).lean()
+  ]);
+  const porId = new Map(prpas.map((p) => [String(p._id), p]));
+  const rvs = new Map(revisiones.map((r) => [String(r._id), r]));
+  const canon = new Map(); const enRegistro = new Set();
+  for (const c of registro) { enRegistro.add(String(c._id)); for (const b of c.beneficios || []) canon.set(String(b.canonica), b); }
+  const porCarga = new Map();
+  for (const c of cargas) { const k = String(c.prpaId); const x = porCarga.get(k) || { n: 0, estado: null }; x.n++; x.estado = c.estado; porCarga.set(k, x); }
+  const items = [];
+  for (const ev of evs) {
+    const k = String(ev._id); const p = porId.get(k);
+    if (!p) continue;
+    const it = itemBeneficio(ev, p, { revision: rvs.get(k), beneficio: canon.get(k), enRegistro: enRegistro.has(String(p.causaId)), cargas: porCarga.get(k) });
+    if (it.causaId && caratulas.has(it.causaId)) { it.caratula = caratulas.get(it.causaId); it.caratulaNorm = sinAcentos(it.caratula); }
+    items.push(it);
+  }
+  return { items, creadoEn: Date.now() };
+}
+
+/** Índice vigente; si venció se renueva en segundo plano y se sirve el anterior (salvo `forzar`). */
+async function obtenerIndice(forzar = false) {
+  const renovar = () => {
+    if (!indicePromesa) indicePromesa = module.exports._cargarIndice().then((x) => { indice = x; return x; }).finally(() => { indicePromesa = null; });
+    return indicePromesa;
+  };
+  if (!indice || forzar) return renovar();
+  if (Date.now() - indice.creadoEn > TTL_INDICE) renovar().catch((err) => logger.error(`hc-relevamiento índice de revisión: ${err.message}`));
+  return indice;
+}
+const invalidarIndice = () => { if (indice) indice.creadoEn = 0; };
+
+/** Trae las carátulas que falten para esos ítems y las deja en memoria. */
+async function completarCaratulas(items) {
+  const faltan = [...new Set(items.filter((x) => x.causaId && !caratulas.has(x.causaId)).map((x) => x.causaId))];
+  for (let i = 0; i < faltan.length; i += 2000) {
+    const lote = faltan.slice(i, i + 2000);
+    const docs = await module.exports._buscarCaratulas(lote);
+    const vistas = new Map(docs.map((c) => [String(c._id), c.caratula || '']));
+    for (const id of lote) caratulas.set(id, vistas.get(id) || '');
+  }
+  for (const x of items) if (x.causaId && x.caratula === null && caratulas.has(x.causaId)) { x.caratula = caratulas.get(x.causaId); x.caratulaNorm = sinAcentos(x.caratula); }
+}
+const caratulasCompletas = (items) => items.every((x) => !x.causaId || x.caratula !== null);
 
 // Evaluador BlueCorp (pjn-liquidacion-worker/scripts/hc-relevamiento-programa.js): un documento por anexo del haber de caja
 // en `previsional-hc-programa` y uno por pasada en `previsional-hc-programa-resumen`. BlueCorp no es la norma: sirve de
@@ -72,7 +143,7 @@ function normalizarCorrecciones(c) {
   const out = {};
   if (c.fechas) {
     out.fechas = {};
-    for (const k of ['fad', 'cese', 'solicitud', 'alta', 'acuerdo']) {
+    for (const k of ['fad', 'cese', 'solicitud', 'alta', 'acuerdo', 'fallecimiento']) {
       const v = c.fechas[k];
       if (v === undefined || v === null || v === '') continue;
       if (!esFecha(v)) throw new Error(`fecha ${k} inválida (AAAA-MM-DD)`);
@@ -81,7 +152,7 @@ function normalizarCorrecciones(c) {
   }
   if (c.impresos) {
     out.impresos = {};
-    for (const k of ['W', 'R', 'sumatoriaDep', 'PBU', 'PC', 'PAP']) {
+    for (const k of ['W', 'R', 'sumatoriaDep', 'sumatoriaAut', 'ingresoBase', 'PBU', 'PC', 'PAP']) {
       const v = num(c.impresos[k]);
       if (v === null) continue;
       if (!Number.isFinite(v) || v < 0) throw new Error(`importe ${k} inválido`);
@@ -111,6 +182,24 @@ function normalizarCorrecciones(c) {
       return { periodo: f.periodo, importe, moneda: f.moneda ? String(f.moneda).slice(0, 12) : 'auto', hasta: f.hasta && esMes(f.hasta) ? f.hasta : undefined, meses: meses > 1 ? meses : undefined };
     });
   }
+  // categorías de autónomos: período (desde y hasta o cantidad de meses) y la letra de la categoría o la renta impresa
+  if (Array.isArray(c.categorias) && c.categorias.length) {
+    if (c.categorias.length > 200) throw new Error('demasiadas categorías (máximo 200)');
+    out.categorias = c.categorias.map((f, i) => {
+      if (!esMes(f.desde)) throw new Error(`categoría ${i + 1}: desde inválido (AAAA-MM)`);
+      const meses = num(f.meses); const renta = num(f.renta);
+      if (f.hasta && !esMes(f.hasta)) throw new Error(`categoría ${i + 1}: hasta inválido (AAAA-MM)`);
+      if (f.hasta && f.hasta < f.desde) throw new Error(`categoría ${i + 1}: el hasta es anterior al desde`);
+      if (!f.hasta && !(meses > 0)) throw new Error(`categoría ${i + 1}: falta el hasta o la cantidad de meses`);
+      if (meses !== null && (!Number.isInteger(meses) || meses < 1 || meses > 720)) throw new Error(`categoría ${i + 1}: meses inválidos`);
+      if (renta !== null && (!Number.isFinite(renta) || renta < 0)) throw new Error(`categoría ${i + 1}: renta inválida`);
+      const categoria = f.categoria ? String(f.categoria).trim().toUpperCase().slice(0, 6) : '';
+      if (categoria && !/^[A-Z]{1,5}'?$/.test(categoria)) throw new Error(`categoría ${i + 1}: categoría inválida`);
+      if (!categoria && !(renta > 0)) throw new Error(`categoría ${i + 1}: falta la categoría o la renta`);
+      return { desde: f.desde, hasta: f.hasta || undefined, meses: meses || undefined, categoria: categoria || undefined, renta: renta > 0 ? renta : undefined };
+    });
+  }
+  if (c.tipoPrestacion !== undefined && c.tipoPrestacion !== null && String(c.tipoPrestacion).trim()) out.tipoPrestacion = String(c.tipoPrestacion).trim().toUpperCase().slice(0, 80);
   if (typeof c.moratoria === 'boolean') out.moratoria = c.moratoria;
   return out;
 }
@@ -197,8 +286,8 @@ module.exports = {
         Prpa.findById(_id, {
           fuente: 1, fechas: 1, impresos: 1, tiempos: 1, prpa: 1, prpaMeses: 1, calidad: 1, categoriasAutonomo: 1, moratoria: 1,
           tipoPrestacion: 1, url: 1, causaId: 1, causaNumber: 1, causaYear: 1, fuero: 1, movFecha: 1, extraidoEn: 1, hojaIdx: 1,
-          movOrigen: 1, reemplazadoPor: 1, reemplazadoEn: 1, cargaId: 1,
-          'ocr.paginas': 1, 'hoja.moratoria': 1, 'hoja.tipoPrestacion': 1
+          movOrigen: 1, reemplazadoPor: 1, reemplazadoEn: 1, cargaId: 1, docKey: 1, juzgado: 1, secretaria: 1, version: 1, engine: 1,
+          'ocr.paginas': 1, 'hoja.moratoria': 1, 'hoja.tipoPrestacion': 1, 'hoja.conceptos': 1, 'hoja.paginas': 1, 'hoja.fechas': 1
         }).lean(),
         Revision.findById(_id).lean()
       ]);
@@ -206,7 +295,19 @@ module.exports = {
       const cargas = await Carga.find({ $or: [{ prpaId: _id }, { prpaIds: _id }] }, PROY_CARGA).sort({ subidoEn: -1 }).limit(20).lean();
       if (prpa && prpa.ocr && Array.isArray(prpa.ocr.paginas)) prpa.ocr = { paginas: prpa.ocr.paginas.length };
       const reemplazo = prpa && prpa.reemplazadoPor ? String(prpa.reemplazadoPor) : null;
-      res.json({ success: true, data: { evaluacion, prpa, revision, cargas, reemplazo } });
+      // identificadores de la causa (para ir a buscar la resolución a ANSES) y los beneficios que el registro le conoce
+      let causa = null; let beneficios = [];
+      if (prpa && prpa.causaId) {
+        const [c, reg] = await Promise.all([
+          CausasSegSoc.findById(prpa.causaId, { number: 1, year: 1, caratula: 1, juzgado: 1, secretaria: 1, fuero: 1, objeto: 1 }).lean(),
+          RegistroCausa.findById(prpa.causaId, { beneficios: 1 }).lean()
+        ]);
+        causa = c || null;
+        beneficios = ((reg && reg.beneficios) || []).map((b) => ({ fadMes: b.fadMes, canonica: String(b.canonica), estado: b.estado, copias: b.copias || 1 }));
+      }
+      // lo leído campo por campo: qué se extrajo, qué es dudoso y qué falta (con el motivo)
+      const diagnostico = prpa && prpa.fuente === 'detalleBeneficio' ? diagnosticoLectura(prpa, evaluacion, revision) : null;
+      res.json({ success: true, data: { evaluacion, prpa, revision, cargas, reemplazo, causa, beneficios, diagnostico } });
     } catch (err) {
       logger.error(`hc-relevamiento getCaso: ${err.message}`);
       res.status(500).json({ success: false, message: 'Error obteniendo el caso', error: err.message });
@@ -250,10 +351,53 @@ module.exports = {
       );
       // reflejo inmediato en la evaluación (la próxima pasada la recalcula con las correcciones)
       await Evaluacion.updateOne({ _id }, { $set: { 'revision.estado': estado, 'revision.actualizadoEn': ahora, ...(['validada', 'descartada'].includes(estado) ? { 'revision.requerida': false } : {}) } });
+      invalidarIndice();
       res.json({ success: true, data: doc });
     } catch (err) {
       logger.error(`hc-relevamiento putRevision: ${err.message}`);
       res.status(500).json({ success: false, message: 'Error guardando la revisión', error: err.message });
+    }
+  },
+
+  /**
+   * GET /api/hc-relevamiento/revision/beneficios
+   * Beneficios cuya constancia quedó en «insumo»: la lectura no alcanza para juzgarlos. Uno por beneficio (la constancia
+   * canónica del registro por causa); con `alcance=constancias`, todas las copias.
+   * Query: alcance (beneficios|constancias), motivo (o 'ninguno'), clase (tipo de prestación), anio (de la causa),
+   *        fadAnio (o 'sin'), falta, dudoso (clave de campo), revision (sin_revisar|corregida), carga (con),
+   *        q (expediente «número/año», número, carátula o id), orden ([-]expediente|fad|movFecha|pendientes|motivos|caratula),
+   *        page, limit (max 200), refrescar=1 (rearma el índice).
+   */
+  async listBeneficiosRevision(req, res) {
+    try {
+      const page = Math.max(1, parseInt(req.query.page || '1', 10));
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '50', 10)));
+      const idx = await obtenerIndice(req.query.refrescar === '1');
+      const texto = String(req.query.q || '').trim();
+      const porCaratula = !!texto && !/^[\d\s/]+$/.test(texto) && !/^[0-9a-f]{24}$/i.test(texto);
+      const ordenCaratula = /caratula$/.test(String(req.query.orden || ''));
+      // buscar u ordenar por carátula necesita todas; si no, alcanzan las de la página y el resto se completa de fondo
+      if ((porCaratula || ordenCaratula) && !caratulasCompletas(idx.items)) await completarCaratulas(idx.items);
+      const { docs: todos, base, alcance } = filtrarBeneficios(idx.items, req.query);
+      const docs = todos.slice((page - 1) * limit, page * limit);
+      await completarCaratulas(docs);
+      if (!caratulasCompletas(idx.items) && !caratulasPromesa) {
+        caratulasPromesa = completarCaratulas(idx.items).catch((err) => logger.error(`hc-relevamiento carátulas: ${err.message}`)).finally(() => { caratulasPromesa = null; });
+      }
+      res.json({
+        success: true,
+        data: {
+          docs: docs.map(({ caratulaNorm, ...x }) => x),
+          total: todos.length, page, limit, pages: Math.ceil(todos.length / limit), alcance,
+          universo: { beneficios: idx.items.filter((x) => x.canonica).length, constancias: idx.items.length },
+          facetas: facetasBeneficios(base),
+          etiquetas: { clases: CLASES, campos: ETIQUETAS },
+          indiceEn: new Date(idx.creadoEn || Date.now()).toISOString()
+        }
+      });
+    } catch (err) {
+      logger.error(`hc-relevamiento listBeneficiosRevision: ${err.message}`);
+      res.status(500).json({ success: false, message: 'Error listando los beneficios en revisión', error: err.message });
     }
   },
 
@@ -333,6 +477,7 @@ module.exports = {
         subidoPor: req.userId || null, subidoEn: new Date(), intentos: 0
       };
       await Carga.collection.insertOne(doc);
+      invalidarIndice();
       const { s3: _omit, ...publica } = doc;
       res.status(201).json({ success: true, data: publica });
     } catch (err) {
@@ -448,5 +593,9 @@ module.exports = {
     }
   },
 
-  _normalizarCorrecciones: normalizarCorrecciones
+  _normalizarCorrecciones: normalizarCorrecciones,
+  // puntos de acceso a la base del índice de revisión (los tests los reemplazan)
+  _cargarIndice: cargarIndice,
+  _buscarCaratulas: (ids) => CausasSegSoc.find({ _id: { $in: ids } }, { caratula: 1 }).lean(),
+  _reiniciarIndice: () => { indice = null; indicePromesa = null; caratulas.clear(); caratulasPromesa = null; }
 };
