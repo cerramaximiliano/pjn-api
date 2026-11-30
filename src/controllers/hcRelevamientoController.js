@@ -11,6 +11,7 @@ const mongoose = require('mongoose');
 const AWS = require('aws-sdk');
 const { CausasSegSoc } = require('pjn-models');
 const { logger } = require('../config/pino');
+const { LISTAS: LISTAS_CONCEPTOS, filtroLista } = require('../utils/hcConceptos');
 const { CLASES, ETIQUETAS, sinAcentos, diagnosticoLectura, itemBeneficio, filtrarBeneficios, facetasBeneficios } = require('../utils/hcLectura');
 
 const suelto = (nombre, coleccion) =>
@@ -269,6 +270,50 @@ module.exports = {
     } catch (err) {
       logger.error(`hc-relevamiento listCasos: ${err.message}`);
       res.status(500).json({ success: false, message: 'Error listando casos', error: err.message });
+    }
+  },
+
+  /**
+   * GET /api/hc-relevamiento/conceptos
+   * Listados para evaluar más adelante (apartamientos de ANSES y diferencias sin explicar de zona austral, complemento al
+   * mínimo y descuento por máximo). Query: lista (id), soloBase=1 (solo con PBU, PC y PAP cerradas), page, limit (max 200).
+   * Devuelve los listados con su conteo y la página del listado pedido, con datos de la constancia para ubicarla.
+   */
+  async listConceptos(req, res) {
+    try {
+      const page = Math.max(1, parseInt(req.query.page || '1', 10));
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '50', 10)));
+      const soloBase = req.query.soloBase === '1';
+      const conteos = await Promise.all(LISTAS_CONCEPTOS.map((l) => Evaluacion.countDocuments(filtroLista(l.id, { soloBase }))));
+      const listas = LISTAS_CONCEPTOS.map((l, i) => ({ id: l.id, grupo: l.grupo, titulo: l.titulo, descripcion: l.descripcion, n: conteos[i] }));
+      const lista = LISTAS_CONCEPTOS.some((l) => l.id === req.query.lista) ? String(req.query.lista) : LISTAS_CONCEPTOS[0].id;
+      const filter = filtroLista(lista, { soloBase });
+      const total = listas.find((l) => l.id === lista).n;
+      const evals = await Evaluacion.find(filter, { estado: 1, fadMes: 1, causaYear: 1, moratoria: 1, conceptos: 1, evaluadoEn: 1 })
+        .sort({ fadMes: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).lean();
+      const prpas = await Prpa.find({ _id: { $in: evals.map((e) => e._id) } }, { causaNumber: 1, causaYear: 1, juzgado: 1, fechas: 1, tipoPrestacion: 1, 'tiempos.informado.total': 1, 'impresos.totalMensual': 1, 'impresos.descuentoOS': 1 }).lean();
+      const porId = new Map(prpas.map((p) => [String(p._id), p]));
+      const mes = (v) => (v ? (v instanceof Date ? v.toISOString() : String(v)).slice(0, 7) : null);
+      const docs = evals.map((e) => {
+        const p = porId.get(String(e._id)) || {};
+        const t = p.tiempos && p.tiempos.informado && p.tiempos.informado.total;
+        return {
+          ...e,
+          causaNumber: p.causaNumber || null,
+          causaYear: p.causaYear || e.causaYear || null,
+          juzgado: p.juzgado || null,
+          acuerdoMes: mes(p.fechas && p.fechas.acuerdo),
+          altaMes: mes(p.fechas && p.fechas.alta),
+          tipoPrestacion: p.tipoPrestacion || null,
+          anios: t && Number.isFinite(Number(t.a)) ? Number(t.a) : null,
+          totalMensual: (p.impresos && p.impresos.totalMensual) || null,
+          descuentoOS: (p.impresos && p.impresos.descuentoOS) || null
+        };
+      });
+      res.json({ success: true, data: { listas, lista, soloBase, docs, total, page, limit, pages: Math.ceil(total / limit) } });
+    } catch (err) {
+      logger.error(`hc-relevamiento listConceptos: ${err.message}`);
+      res.status(500).json({ success: false, message: 'Error listando conceptos', error: err.message });
     }
   },
 

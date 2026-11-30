@@ -16,6 +16,7 @@ router.get('/casos', controller.listCasos);
 router.get('/casos/:id', controller.getCaso);
 router.put('/casos/:id/revision', controller.putRevision);
 router.get('/desvios', controller.getDesvios);
+router.get('/conceptos', controller.listConceptos);
 // Beneficios en «insumo» (la lectura no alcanza): listado filtrable con los identificadores de la causa y de la constancia
 router.get('/revision/beneficios', controller.listBeneficiosRevision);
 
