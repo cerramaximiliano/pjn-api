@@ -8,6 +8,7 @@ const ALLOWED_WORKER_FIELDS = [
 	'batchSize',
 	'lockTimeoutMinutes',
 	'updateThresholdHours',
+	'mantenerUpdate',
 	'errorCooldown.enabled',
 	'errorCooldown.maxConsecutiveErrors',
 	'errorCooldown.cooldownHours',

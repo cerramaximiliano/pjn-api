@@ -14,6 +14,8 @@ const schema = new Schema(
 		cronPattern: { type: String, default: '*/2 * * * *' },
 		batchSize: { type: Number, default: 1 },
 		updateThresholdHours: { type: Number, default: 24 },
+		// true: el worker no baja update después de procesar (causas en seguimiento hasta que el admin las baje)
+		mantenerUpdate: { type: Boolean, default: false },
 		lockTimeoutMinutes: { type: Number, default: 5 },
 		errorCooldown: {
 			enabled: { type: Boolean, default: true },
